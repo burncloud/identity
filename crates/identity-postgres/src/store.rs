@@ -5,7 +5,7 @@ use sqlx::{Row, SqlSafeStr};
 
 use crate::StoreError;
 
-/// 表上分开存放的密钥状态。本层只读写这三态，不执行吊销或禁用。
+/// 表上分开存放的密钥状态。`revoke` 和 `disable` 只把 `active` 比较并交换成对应状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyStatus {
     Active,
@@ -35,6 +35,8 @@ impl PostgresKeys {
     }
 
     /// 执行本 crate 的迁移。已经执行过的版本会再成功一次。
+    ///
+    /// 迁移写入 sqlx 默认表 `_sqlx_migrations`。与 billing 共用同一数据库时，必须给 identity 单独的 schema。
     ///
     /// # Errors
     ///
@@ -95,6 +97,41 @@ impl PostgresKeys {
             None => Err(StoreError::NotFound),
         }
     }
+
+    /// 把状态从 `active` 比较并交换成 `revoked`。不会把 `disabled` 改成 `revoked`。
+    ///
+    /// # Errors
+    ///
+    /// 没有这个 `KeyId` 时返回 [`StoreError::NotFound`]。已经不是 `active` 时返回 [`StoreError::AlreadyInactive`]。数据库失败时返回 [`StoreError::Database`]。
+    pub async fn revoke(&self, key: &KeyId) -> Result<(), StoreError> {
+        self.cas_inactive(key, "revoked").await
+    }
+
+    /// 把状态从 `active` 比较并交换成 `disabled`。不会把 `revoked` 改成 `disabled`。
+    ///
+    /// # Errors
+    ///
+    /// 没有这个 `KeyId` 时返回 [`StoreError::NotFound`]。已经不是 `active` 时返回 [`StoreError::AlreadyInactive`]。数据库失败时返回 [`StoreError::Database`]。
+    pub async fn disable(&self, key: &KeyId) -> Result<(), StoreError> {
+        self.cas_inactive(key, "disabled").await
+    }
+
+    async fn cas_inactive(&self, key: &KeyId, status: &'static str) -> Result<(), StoreError> {
+        let updated =
+            sqlx::query("UPDATE api_keys SET status = $2 WHERE key_id = $1 AND status = 'active'")
+                .bind(key.0.as_str())
+                .bind(status)
+                .execute(&self.pool)
+                .await
+                .map_err(database)?;
+        if updated.rows_affected() == 1 {
+            return Ok(());
+        }
+        match self.get(key).await {
+            Ok(_) => Err(StoreError::AlreadyInactive),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 fn status_code(status: KeyStatus) -> &'static str {
@@ -151,7 +188,7 @@ mod tests {
     use kernel::model::{AccountId, KeyId, UnixMillis};
 
     use super::{KeyRecord, KeyStatus, PostgresKeys};
-    use crate::StoreError;
+    use crate::{generate_key, StoreError};
 
     fn record(key: &str, hash: &str, status: KeyStatus) -> KeyRecord {
         KeyRecord {
@@ -177,6 +214,7 @@ mod tests {
     fn class(error: &StoreError) -> &'static str {
         match error {
             StoreError::NotFound => "missing",
+            StoreError::AlreadyInactive => "inactive",
             StoreError::DuplicateKey => "key",
             StoreError::DuplicateHash => "hash",
             StoreError::ClockOutOfRange => "clock",
@@ -251,6 +289,63 @@ mod tests {
                     .await
                     .join(","),
                 "active,revoked,disabled"
+            );
+        });
+    }
+
+    async fn apply(keys: &PostgresKeys, key: &KeyId, status: KeyStatus) -> Result<(), StoreError> {
+        match status {
+            KeyStatus::Revoked => keys.revoke(key).await,
+            KeyStatus::Disabled => keys.disable(key).await,
+            KeyStatus::Active => panic!("active is not a transition"),
+        }
+    }
+
+    #[test]
+    fn active_status_changes_once_and_plaintext_stays_out_of_the_table() {
+        runtime().block_on(async {
+            let keys = migrated().await;
+            for (first, second) in [
+                (KeyStatus::Revoked, KeyStatus::Disabled),
+                (KeyStatus::Disabled, KeyStatus::Revoked),
+            ] {
+                let generated = generate_key().expect("generate");
+                let plain = generated.plaintext.0.clone();
+                let key = generated.stored.key.clone();
+                keys.insert(&KeyRecord {
+                    stored: generated.stored,
+                    account: AccountId("acct".to_owned()),
+                    status: KeyStatus::Active,
+                    created_at: UnixMillis(7),
+                })
+                .await
+                .expect("insert");
+                apply(&keys, &key, first).await.expect("first");
+                assert_eq!(keys.get(&key).await.expect("get").status, first);
+                assert_eq!(
+                    class(&apply(&keys, &key, first).await.expect_err("again")),
+                    "inactive"
+                );
+                assert_eq!(
+                    class(&apply(&keys, &key, second).await.expect_err("cross")),
+                    "inactive"
+                );
+                let blob = column(
+                    &keys,
+                    "SELECT concat_ws(chr(10), key_id, account, hash, prefix, status, created_at::text) FROM api_keys",
+                )
+                .await
+                .join("\n");
+                assert!(!blob.contains(&plain), "plaintext stored");
+            }
+            let missing = KeyId("missing".to_owned());
+            assert_eq!(
+                class(&keys.revoke(&missing).await.expect_err("revoke")),
+                "missing"
+            );
+            assert_eq!(
+                class(&keys.disable(&missing).await.expect_err("disable")),
+                "missing"
             );
         });
     }

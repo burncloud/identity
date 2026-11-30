@@ -3,6 +3,8 @@
 pub enum StoreError {
     #[error("没有这个 KeyId")]
     NotFound,
+    #[error("密钥已停用")]
+    AlreadyInactive,
     #[error("KeyId 已存在")]
     DuplicateKey,
     #[error("哈希已存在")]
