@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "API key 的 Postgres 存储：只存哈希和展示用前缀。"
+description = "API key 的 Postgres 存储：只存哈希和展示用前缀，并发 key、校验、吊销、禁用。"
 
 [dependencies]
 kernel = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }

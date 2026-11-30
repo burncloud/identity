@@ -183,6 +183,16 @@ fn database(error: sqlx::Error) -> StoreError {
 }
 
 #[cfg(test)]
+pub(crate) async fn dump_rows(keys: &PostgresKeys) -> String {
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT key_id || account || hash || prefix || status FROM api_keys")
+            .fetch_all(&keys.pool)
+            .await
+            .expect("dump");
+    rows.join("")
+}
+
+#[cfg(test)]
 mod tests {
     use identity::model::{KeyHash, KeyPrefix, StoredKey};
     use kernel::model::{AccountId, KeyId, UnixMillis};
