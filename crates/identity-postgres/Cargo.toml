@@ -1,0 +1,11 @@
+[package]
+name = "identity-postgres"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "API key 的 Postgres 存储：只存哈希和展示用前缀。"
+
+[lints]
+workspace = true
