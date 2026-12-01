@@ -11,7 +11,7 @@ description = "API key 的 Postgres 存储：只存哈希和展示用前缀，�
 kernel = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
 identity = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
 getrandom = "=0.4.3"
-sha2 = { version = "=0.11.2", default-features = false }
+sha2 = { version = "=0.11.3", default-features = false }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate"] }
 subtle = "=2.6.1"
 thiserror = "=2.0.21"
