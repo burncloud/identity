@@ -5,6 +5,10 @@ use sqlx::{Row, SqlSafeStr};
 
 use crate::StoreError;
 
+mod listing;
+
+pub use listing::KeySummary;
+
 /// 表上分开存放的密钥状态。`revoke` 和 `disable` 只把 `active` 比较并交换成对应状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyStatus {
