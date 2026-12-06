@@ -181,4 +181,38 @@ mod tests {
             ));
         });
     }
+
+    #[test]
+    fn listing_rejects_negative_created_at_with_clock_out_of_range() {
+        runtime().block_on(async {
+            let keys = migrated().await;
+            keys.insert(&record("a", "k1", 10)).await.expect("insert a");
+            keys.insert(&record("b", "k2", 20)).await.expect("insert b");
+            sqlx::query("ALTER TABLE api_keys DROP CONSTRAINT api_keys_created_at_check")
+                .execute(&keys.pool)
+                .await
+                .expect("drop created_at check");
+            sqlx::query(
+                "INSERT INTO api_keys (key_id, account, hash, prefix, status, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind("k-neg")
+            .bind("a")
+            .bind("hash-of-k-neg")
+            .bind("pre-kneg")
+            .bind("active")
+            .bind(-1_i64)
+            .execute(&keys.pool)
+            .await
+            .expect("insert negative created_at");
+            let result = keys.list_by_account(&account("a")).await;
+            assert!(
+                matches!(result, Err(StoreError::ClockOutOfRange)),
+                "expected ClockOutOfRange, got {result:?}"
+            );
+            assert_eq!(
+                keys.list_by_account(&account("b")).await.expect("list b"),
+                vec![summary("k2", KeyStatus::Active, 20)]
+            );
+        });
+    }
 }
