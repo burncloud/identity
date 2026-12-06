@@ -24,7 +24,7 @@ pub struct KeyRecord {
 
 /// `api_keys` 表。只保存哈希和展示用前缀，不保存完整明文。
 pub struct PostgresKeys {
-    pool: sqlx::PgPool,
+    pub(crate) pool: sqlx::PgPool,
 }
 
 impl PostgresKeys {
@@ -42,13 +42,22 @@ impl PostgresKeys {
     ///
     /// 迁移失败时返回 [`StoreError::Migrate`]。
     pub async fn migrate(&self) -> Result<(), StoreError> {
-        Migrator::with_migrations(vec![Migration::new(
-            1,
-            "api_keys".into(),
-            MigrationType::Simple,
-            include_str!("../migrations/0001_api_keys.sql").into_sql_str(),
-            false,
-        )])
+        Migrator::with_migrations(vec![
+            Migration::new(
+                1,
+                "api_keys".into(),
+                MigrationType::Simple,
+                include_str!("../migrations/0001_api_keys.sql").into_sql_str(),
+                false,
+            ),
+            Migration::new(
+                2,
+                "customer_types".into(),
+                MigrationType::Simple,
+                include_str!("../migrations/0002_customer_types.sql").into_sql_str(),
+                false,
+            ),
+        ])
         .run(&self.pool)
         .await
         .map_err(|error| StoreError::Migrate(Box::new(error)))
