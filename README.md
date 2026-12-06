@@ -127,3 +127,34 @@ bash .burncloud-ci/scripts/check-unsafe.sh .
 ```
 
 `cargo audit` 在没有 `Cargo.lock` 时会失败，所以锁文件必须提交。没有第三方依赖时，`run-cargo-vet.sh` 用临时空策略运行 `cargo vet`，不需要把 `supply-chain/` 提交进仓库。
+
+## 发布说明：迁移 0002（`customer_types`）与回滚策略
+
+`crates/identity-postgres` 在 `0002_customer_types.sql` 中新增 `customer_types` 表（不改动已有 `api_keys` 表）。与 `billing` 共用同一数据库时，仍须为 `identity` 使用独立 schema。
+
+### 旧版本调用 `PostgresKeys::migrate()` 会失败（`VersionMissing(2)`）
+
+- 数据库执行迁移 `0002_customer_types.sql` 后，`_sqlx_migrations` 会记录版本 `2`。
+- 只注册了 `0001_api_keys.sql` 的旧版本实例调用 `PostgresKeys::migrate()` 时，SQLx 的 `Migrator::with_migrations` 默认校验所有已执行版本都已在当前二进制注册（不忽略缺失版本），且 `PostgresKeys::migrate()` 没有跳过该校验的运行时开关，因此会返回 `StoreError::Migrate`（内层为 `sqlx::migrate::MigrateError::VersionMissing(2)`）。
+- 受影响的两类场景：
+  1. **回滚到旧二进制**：数据库已执行 `0002` 后，将服务回退到只含 `0001` 的旧二进制并按 `PostgresKeys::new` 文档在启动时调用 `PostgresKeys::migrate()`，实例无法启动。
+  2. **滚动发布期间重启的旧实例**：滚动发布中一旦有新实例先执行了 `0002`，仍在服役的旧实例如果重启、重建或扩容并在启动时调用 `PostgresKeys::migrate()`，同样会因 `VersionMissing(2)` 启动失败。（已启动且未重启的旧实例读写 `api_keys` 不受影响。）
+
+### 回滚策略：只能前滚，禁止删 `_sqlx_migrations` 记录
+
+对按文档在启动时调用 `PostgresKeys::migrate()` 的部署，**数据库执行 `0002` 后没有安全回滚到旧二进制的办法，只能前滚（roll-forward）**。原因如下：
+
+1. **旧二进制无法通过启动迁移**：旧二进制固定只注册版本 `1` 且不忽略缺失版本，面对含版本 `2` 的 `_sqlx_migrations` 必然返回 `VersionMissing(2)`。
+2. **禁止删除 `_sqlx_migrations` 中的版本 `2` 记录**：
+   - 若仅删除 `_sqlx_migrations` 的版本 `2` 而保留 `customer_types` 表，后续新版本再调用 `PostgresKeys::migrate()` 会重新执行 `0002_customer_types.sql`（`CREATE TABLE customer_types` 不带 `IF NOT EXISTS`），必然因表已存在而持续失败，导致新版本无法启动并阻塞后续迁移。
+   - 若同时 `DROP TABLE customer_types`，会直接丢失客户类型数据。
+3. **禁止用升级前整库备份回档**：回档不仅会丢掉升级后写入的 `customer_types` 数据，还会丢失快照之后对 `api_keys` 的新建、吊销和禁用记录，带来数据丢失与安全风险。
+
+### 保留 `customer_types` 数据的前滚步骤与发布注意
+
+1. **保持数据库不变**：不删除或修改 `_sqlx_migrations` 中的版本 `1`、`2` 记录，不删改 `customer_types` 表，确保 `customer_types` 与 `api_keys` 数据零丢失。
+2. **发布前滚修复版本**：基于同时注册 `0001` 与 `0002` 的 `identity-postgres` 构建新二进制（`PostgresKeys::migrate()` 幂等通过），在上层代码回退或关闭有问题的行为。
+3. **完成全量替换**：将全部实例滚动升级到该前滚版本；`customer_types` 已有数据完整保留，待功能恢复后可直接继续使用。
+4. **滚动发布注意**：在 `0002` 执行后尽快完成新版本切换，避免期间旧实例重启或旧副本扩容。
+
+> 例外：若调用方已把迁移拆为独立的一次性任务、**旧二进制启动路径不会调用 `PostgresKeys::migrate()`**，由于 `0002` 未改动 `api_keys` 表，旧二进制可直接重启运行且不会读写或删除 `customer_types` 数据（但旧版本不具备读写客户类型的能力）；凡遵循 `PostgresKeys::new` 文档在启动时调用 `migrate()` 的部署，均须按上述步骤前滚。
