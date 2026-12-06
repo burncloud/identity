@@ -72,6 +72,9 @@ fn database(error: sqlx::Error) -> CustomerTypeError {
 
 #[cfg(test)]
 mod tests {
+    //! 并发写入测试的检出范围：
+    //! - `concurrent_set_customer_type_keeps_single_valid_row_without_errors`（同时开火）：检出退化为普通 `INSERT` 或 `ON CONFLICT DO NOTHING` 的情况，不能稳定检出非原子的先查后写。
+    //! - `set_customer_type_blocks_on_uncommitted_insert_and_overwrites_after_commit`（未提交事务持锁）：确定性检出退化为非原子的先查后写（先 `SELECT` 看不到未提交行，转走 `INSERT` 并在先写事务提交后撞上主键冲突 `23505`），同时也能检出普通 `INSERT` 与 `ON CONFLICT DO NOTHING`。
     use std::convert::Infallible;
     use std::future::Future;
     use std::pin::pin;
@@ -94,6 +97,7 @@ mod tests {
     };
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+    const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
     const CONCURRENT_WRITERS: usize = 8;
 
     struct FixedClock(UnixMillis);
@@ -399,18 +403,34 @@ mod tests {
         );
     }
 
+    fn assert_sqlstate(error: &sqlx::Error, expected: &str) {
+        assert_eq!(
+            error
+                .as_database_error()
+                .and_then(sqlx::error::DatabaseError::code)
+                .as_deref(),
+            Some(expected)
+        );
+    }
+
     async fn assert_0002_schema_and_constraints(
         keys: &PostgresKeys,
         acct_a: &AccountId,
         acct_b: &AccountId,
     ) {
-        let columns: Vec<String> = sqlx::query_scalar(
-            "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'customer_types' ORDER BY column_name",
+        let columns: Vec<(String, String)> = sqlx::query_as(
+            "SELECT column_name::text, is_nullable::text FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'customer_types' ORDER BY column_name",
         )
         .fetch_all(&keys.pool)
         .await
         .expect("columns");
-        assert_eq!(columns, vec!["account", "customer_type"]);
+        assert_eq!(
+            columns,
+            vec![
+                ("account".to_owned(), "NO".to_owned()),
+                ("customer_type".to_owned(), "NO".to_owned()),
+            ]
+        );
 
         assert_eq!(
             keys.customer_type(acct_a).await.expect("default a"),
@@ -458,6 +478,14 @@ mod tests {
         .await
         .expect_err("pkey check");
         assert_constraint(&dup_account, "customer_types_pkey");
+
+        let null_customer_type = sqlx::query(
+            "INSERT INTO customer_types (account, customer_type) VALUES ('null-type', NULL)",
+        )
+        .execute(&keys.pool)
+        .await
+        .expect_err("not-null check");
+        assert_sqlstate(&null_customer_type, "23502");
     }
 
     #[test]
@@ -630,6 +658,96 @@ mod tests {
             })
             .await
             .expect("concurrent test timed out");
+        });
+    }
+
+    async fn wait_until_blocked_on_tx(
+        pool: &sqlx::PgPool,
+        blocker_pid: i32,
+        writer: &mut tokio::task::JoinHandle<Result<(), CustomerTypeError>>,
+    ) {
+        loop {
+            if writer.is_finished() {
+                let outcome = writer.await.expect("writer task panicked");
+                panic!("writer finished before uncommitted insert committed: {outcome:?}");
+            }
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_locks waiter
+                    JOIN pg_locks holder
+                      ON holder.locktype = waiter.locktype
+                     AND holder.transactionid = waiter.transactionid
+                    WHERE holder.pid = $1
+                      AND holder.locktype = 'transactionid'
+                      AND holder.granted
+                      AND NOT waiter.granted
+                      AND waiter.pid <> holder.pid
+                )",
+            )
+            .bind(blocker_pid)
+            .fetch_one(pool)
+            .await
+            .expect("query pg_locks");
+            if blocked {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[test]
+    fn set_customer_type_blocks_on_uncommitted_insert_and_overwrites_after_commit() {
+        runtime().block_on(async {
+            tokio::time::timeout(TEST_TIMEOUT, async {
+                let keys = migrated().await;
+                let target = account("uncommitted-race");
+
+                let mut blocker_tx = keys.pool.begin().await.expect("begin blocker tx");
+                let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut *blocker_tx)
+                    .await
+                    .expect("blocker pid");
+                sqlx::query("INSERT INTO customer_types (account, customer_type) VALUES ($1, $2)")
+                    .bind(target.0.as_str())
+                    .bind(customer_code(CustomerType::Cheapest))
+                    .execute(&mut *blocker_tx)
+                    .await
+                    .expect("uncommitted insert");
+
+                let writer_keys = PostgresKeys::new(keys.pool.clone());
+                let writer_target = target.clone();
+                let mut writer = tokio::spawn(async move {
+                    writer_keys
+                        .set_customer_type(&writer_target, CustomerType::Quality)
+                        .await
+                });
+
+                tokio::time::timeout(
+                    LOCK_WAIT_TIMEOUT,
+                    wait_until_blocked_on_tx(&keys.pool, blocker_pid, &mut writer),
+                )
+                .await
+                .expect("timed out waiting for writer to block on uncommitted insert");
+
+                assert!(!writer.is_finished());
+                blocker_tx.commit().await.expect("commit blocker tx");
+
+                tokio::time::timeout(LOCK_WAIT_TIMEOUT, writer)
+                    .await
+                    .expect("timed out waiting for writer after commit")
+                    .expect("writer task panicked")
+                    .expect("set_customer_type failed after uncommitted insert committed");
+
+                assert_single_valid_row(&keys, &target, &[CustomerType::Quality]).await;
+                let total_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM customer_types")
+                    .fetch_one(&keys.pool)
+                    .await
+                    .expect("count all");
+                assert_eq!(total_rows, 1);
+            })
+            .await
+            .expect("uncommitted insert race test timed out");
         });
     }
 
