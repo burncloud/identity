@@ -16,4 +16,4 @@ pub use material::{
     generate_key, hash_plaintext, key_hashes_equal, plaintext_key_id, GenerateError, GeneratedKey,
 };
 pub use service::{Accounts, KeyServiceError, PostgresKeyService};
-pub use store::{KeyRecord, KeyStatus, PostgresKeys};
+pub use store::{KeyRecord, KeyStatus, KeySummary, PostgresKeys};
