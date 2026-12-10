@@ -202,7 +202,7 @@ mod tests {
     use kernel::model::{AccountId, KeyId, UnixMillis};
     use kernel::ports::Clock;
 
-    use super::{Accounts, PostgresKeyService};
+    use super::{Accounts, KeyServiceError, PostgresKeyService};
     use crate::store::dump_rows;
     use crate::KeyStatus::{Disabled, Revoked};
     use crate::{KeyStatus, PostgresKeys};
@@ -223,6 +223,21 @@ mod tests {
             _account: &AccountId,
         ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
             std::future::ready(Ok(self.0.load(Ordering::Relaxed)))
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, thiserror::Error)]
+    #[error("accounts failed")]
+    struct AccountsDown;
+
+    struct FailingAccounts;
+    impl Accounts for FailingAccounts {
+        type Error = AccountsDown;
+        fn can_issue(
+            &self,
+            _account: &AccountId,
+        ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
+            std::future::ready(Err(AccountsDown))
         }
     }
 
@@ -256,6 +271,10 @@ mod tests {
             .await
             .expect("auth")
             .map(|item| (item.account, item.key))
+    }
+
+    async fn status(service: &Svc, key: &KeyId) -> KeyStatus {
+        service.keys.get(key).await.expect("get").status
     }
 
     async fn stops(service: &Svc, key: &KeyId, kinds: &[KeyStatus], reason: KeyLifecycleRejection) {
@@ -309,8 +328,10 @@ mod tests {
                 assert!(service.limit(key).await.expect("limit").is_none());
             }
             service.revoke(&issued.key).await.expect("revoke");
+            assert_eq!(status(&service, &issued.key).await, Revoked);
             assert_eq!(auth(&service, &plain).await, None);
             stops(&service, &issued.key, &[Revoked, Disabled], AlreadyInactive).await;
+            assert_eq!(status(&service, &issued.key).await, Revoked);
             let second = service.issue(&account).await.expect("second");
             let second_plain = second.plaintext.0.clone();
             assert!(
@@ -318,11 +339,36 @@ mod tests {
             );
             assert_eq!(auth(&service, &plain).await, None);
             service.disable(&second.key).await.expect("disable");
+            assert_eq!(status(&service, &second.key).await, Disabled);
             assert_eq!(auth(&service, &second_plain).await, None);
             stops(&service, &second.key, &[Disabled, Revoked], AlreadyInactive).await;
+            assert_eq!(status(&service, &second.key).await, Disabled);
             stops(&service, &missing, &[Revoked, Disabled], UnknownKey).await;
             open.store(false, Ordering::Relaxed);
             assert!(must_reject(&service.issue(&account).await) == AccountUnavailable);
+        });
+    }
+
+    #[test]
+    fn issue_maps_accounts_error_to_storage_without_inserting_key() {
+        runtime().block_on(async {
+            let account = AccountId("acct".to_owned());
+            let service = PostgresKeyService::new(
+                migrated().await,
+                FixedClock(UnixMillis(42)),
+                FailingAccounts,
+            );
+            let result = service.issue(&account).await;
+            assert!(matches!(
+                result,
+                Err(KeyLifecycleError::Storage(KeyServiceError::Accounts(
+                    AccountsDown
+                )))
+            ));
+            assert_eq!(
+                service.keys.list_by_account(&account).await.expect("list"),
+                vec![]
+            );
         });
     }
 }
