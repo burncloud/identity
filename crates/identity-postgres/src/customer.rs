@@ -297,7 +297,7 @@ mod tests {
 
     async fn applied_migrations(pool: &sqlx::PgPool) -> Vec<(i64, String, bool)> {
         sqlx::query_as(
-            "SELECT version, description, success FROM _sqlx_migrations ORDER BY version",
+            "SELECT version, description, success FROM _identity_sqlx_migrations ORDER BY version",
         )
         .fetch_all(pool)
         .await
@@ -513,10 +513,13 @@ mod tests {
                 let acct_a = account("acct-a");
                 let acct_b = account("acct-b");
 
-                assert_eq!(
-                    applied_migrations(&pool).await,
-                    vec![(1, "api_keys".to_owned(), true)]
-                );
+                let legacy_versions: Vec<(i64, String, bool)> = sqlx::query_as(
+                    "SELECT version, description, success FROM _sqlx_migrations ORDER BY version",
+                )
+                .fetch_all(&pool)
+                .await
+                .expect("legacy migrations");
+                assert_eq!(legacy_versions, vec![(1, "api_keys".to_owned(), true)]);
                 let before_tables: Vec<String> = sqlx::query_scalar(
                     "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'customer_types'",
                 )

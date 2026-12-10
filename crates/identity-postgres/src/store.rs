@@ -1,6 +1,6 @@
 use identity::model::{KeyHash, KeyPrefix, StoredKey};
 use kernel::model::{AccountId, KeyId, UnixMillis};
-use sqlx::migrate::{Migration, MigrationType, Migrator};
+use sqlx::migrate::{Migrate, MigrateError, Migration, MigrationType, Migrator};
 use sqlx::{Row, SqlSafeStr};
 
 use crate::StoreError;
@@ -8,6 +8,9 @@ use crate::StoreError;
 mod listing;
 
 pub use listing::KeySummary;
+
+const MIGRATION_TABLE: &str = "_identity_sqlx_migrations";
+const LEGACY_MIGRATION_TABLE: &str = "_sqlx_migrations";
 
 /// 表上分开存放的密钥状态。`revoke` 和 `disable` 只把 `active` 比较并交换成对应状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,13 +43,21 @@ impl PostgresKeys {
 
     /// 执行本 crate 的迁移。已经执行过的版本会再成功一次。
     ///
-    /// 迁移写入 sqlx 默认表 `_sqlx_migrations`。与 billing 共用同一数据库时，必须给 identity 单独的 schema。
+    /// 迁移记录写在独立表 `_identity_sqlx_migrations`，可以与 `billing-postgres` 共用同一 schema。
+    /// 对已部署的旧库，若 `_identity_sqlx_migrations` 尚无成功记录，且当前 schema 的 `_sqlx_migrations` 里存在与本 crate 迁移版本和校验和一致的成功记录，会先将这些记录复制到 `_identity_sqlx_migrations`（不改动 `_sqlx_migrations`，也不覆盖 `_identity_sqlx_migrations` 中已有记录），再继续执行迁移。
+    /// 迁移只能前滚，禁止删除 `_identity_sqlx_migrations` 中的迁移记录。
     ///
     /// # Errors
     ///
     /// 迁移失败时返回 [`StoreError::Migrate`]。
     pub async fn migrate(&self) -> Result<(), StoreError> {
-        Migrator::with_migrations(vec![
+        run_migrations(&self.pool)
+            .await
+            .map_err(|error| StoreError::Migrate(Box::new(error)))
+    }
+
+    fn migrations() -> Vec<Migration> {
+        vec![
             Migration::new(
                 1,
                 "api_keys".into(),
@@ -61,10 +72,7 @@ impl PostgresKeys {
                 include_str!("../migrations/0002_customer_types.sql").into_sql_str(),
                 false,
             ),
-        ])
-        .run(&self.pool)
-        .await
-        .map_err(|error| StoreError::Migrate(Box::new(error)))
+        ]
     }
 
     /// 插入一行。不检查账户是否已开户，也不接受完整明文。
@@ -171,6 +179,58 @@ impl PostgresKeys {
     }
 }
 
+async fn run_migrations(pool: &sqlx::PgPool) -> Result<(), MigrateError> {
+    let mut migrator = Migrator::with_migrations(PostgresKeys::migrations());
+    migrator.dangerous_set_table_name(MIGRATION_TABLE);
+    migrator.set_locking(false);
+
+    let mut conn = pool.acquire().await?;
+    conn.lock().await?;
+    let outcome = async {
+        adopt_legacy_migrations(&mut conn, &migrator).await?;
+        migrator.run(&mut *conn).await
+    }
+    .await;
+    let unlock = conn.unlock().await;
+    if unlock.is_err() {
+        let _ = conn.close().await;
+    }
+    outcome?;
+    unlock
+}
+
+async fn adopt_legacy_migrations(
+    conn: &mut sqlx::PgConnection,
+    migrator: &Migrator,
+) -> Result<(), MigrateError> {
+    conn.ensure_migrations_table(MIGRATION_TABLE).await?;
+    let should_adopt: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM _identity_sqlx_migrations WHERE success = TRUE) \
+         AND EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = current_schema() AND c.relname = $1 AND c.relkind IN ('r', 'p'))",
+    )
+    .bind(LEGACY_MIGRATION_TABLE)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !should_adopt {
+        return Ok(());
+    }
+    let versions: Vec<i64> = migrator.iter().map(|m| m.version).collect();
+    let checksums: Vec<&[u8]> = migrator.iter().map(|m| m.checksum.as_ref()).collect();
+    sqlx::query(
+        "INSERT INTO _identity_sqlx_migrations (version, description, installed_on, success, checksum, execution_time) \
+         SELECT s.version, s.description, s.installed_on, s.success, s.checksum, s.execution_time \
+         FROM _sqlx_migrations s JOIN UNNEST($1::bigint[], $2::bytea[]) AS m(version, checksum) \
+         ON s.version = m.version AND s.checksum = m.checksum \
+         WHERE s.success = TRUE ON CONFLICT (version) DO NOTHING",
+    )
+    .bind(versions)
+    .bind(checksums)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 fn status_code(status: KeyStatus) -> &'static str {
     match status {
         KeyStatus::Active => "active",
@@ -232,9 +292,11 @@ pub(crate) async fn dump_rows(keys: &PostgresKeys) -> String {
 #[cfg(test)]
 mod tests {
     use identity::model::{KeyHash, KeyPrefix, StoredKey};
-    use kernel::model::{AccountId, KeyId, UnixMillis};
+    use identity::ports::CustomerTypes;
+    use kernel::model::{AccountId, CustomerType, KeyId, UnixMillis};
+    use sqlx::migrate::Migrator;
 
-    use super::{KeyRecord, KeyStatus, PostgresKeys};
+    use super::{KeyRecord, KeyStatus, PostgresKeys, LEGACY_MIGRATION_TABLE, MIGRATION_TABLE};
     use crate::{generate_key, StoreError};
 
     fn record(key: &str, hash: &str, status: KeyStatus) -> KeyRecord {
@@ -498,6 +560,88 @@ mod tests {
                     }
                 }
             }
+        });
+    }
+
+    async fn snap(pool: &sqlx::PgPool, table: &str) -> Vec<String> {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT version::text || ',' || description || ',' || success::text || ',' || encode(checksum, 'hex') || ',' || execution_time::text || ',' || installed_on::text FROM {table} ORDER BY version"
+        )))
+        .fetch_all(pool)
+        .await
+        .expect("snapshot")
+    }
+
+    #[test]
+    fn migrates_into_own_table_without_touching_foreign_sqlx_migrations() {
+        runtime().block_on(async {
+            let pool = crate::testdb::schema_pool(&crate::testdb::database_url()).await;
+            let ddl = "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), success BOOLEAN NOT NULL, checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL)";
+            sqlx::query(ddl).execute(&pool).await.expect("create billing table");
+            let ins = "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (1, 'accounts', TRUE, $1, 7)";
+            sqlx::query(ins).bind(vec![0xde_u8, 0xad]).execute(&pool).await.expect("insert billing");
+            let before = snap(&pool, LEGACY_MIGRATION_TABLE).await;
+
+            let keys = PostgresKeys::new(pool.clone());
+            keys.migrate().await.expect("migrate alongside billing");
+            keys.migrate().await.expect("repeat migrate");
+
+            let tables = column(
+                &keys,
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name IN ('api_keys', 'customer_types', '_sqlx_migrations', '_identity_sqlx_migrations') ORDER BY table_name",
+            )
+            .await;
+            assert_eq!(tables, ["_identity_sqlx_migrations", "_sqlx_migrations", "api_keys", "customer_types"]);
+            assert_eq!(snap(&pool, LEGACY_MIGRATION_TABLE).await, before);
+            let sel = "SELECT version, description, success, checksum FROM _identity_sqlx_migrations ORDER BY version";
+            let applied: Vec<(i64, String, bool, Vec<u8>)> = sqlx::query_as(sel).fetch_all(&pool).await.expect("applied");
+            let expected: Vec<_> = PostgresKeys::migrations()
+                .into_iter()
+                .map(|m| (m.version, m.description.into_owned(), true, m.checksum.into_owned()))
+                .collect();
+            assert_eq!(applied, expected);
+            let row = record("k1", "h1", KeyStatus::Active);
+            keys.insert(&row).await.expect("insert key");
+            assert_eq!(keys.get(&row.stored.key).await.expect("get key"), row);
+            let acct = AccountId("a1".to_owned());
+            keys.set_customer_type(&acct, CustomerType::Quality).await.expect("set customer");
+            assert_eq!(keys.customer_type(&acct).await.expect("get customer"), CustomerType::Quality);
+        });
+    }
+
+    #[test]
+    fn adopts_legacy_identity_migrations_without_rerunning_ddl() {
+        runtime().block_on(async {
+            let pool = crate::testdb::schema_pool(&crate::testdb::database_url()).await;
+            let legacy = Migrator::with_migrations(PostgresKeys::migrations());
+            legacy.run(&pool).await.expect("legacy migrate");
+            let keys = PostgresKeys::new(pool.clone());
+            let row = record("legacy-k1", "legacy-h1", KeyStatus::Active);
+            let acct = AccountId("legacy-a1".to_owned());
+            keys.insert(&row).await.expect("seed key");
+            keys.set_customer_type(&acct, CustomerType::Cheapest)
+                .await
+                .expect("seed");
+            let before = snap(&pool, LEGACY_MIGRATION_TABLE).await;
+
+            keys.migrate().await.expect("adopt legacy migrations");
+
+            assert_eq!(snap(&pool, MIGRATION_TABLE).await, before);
+            assert_eq!(snap(&pool, LEGACY_MIGRATION_TABLE).await, before);
+            assert_eq!(keys.get(&row.stored.key).await.expect("key intact"), row);
+            assert_eq!(
+                keys.customer_type(&acct).await.expect("customer"),
+                CustomerType::Cheapest
+            );
+
+            let upd =
+                "UPDATE _identity_sqlx_migrations SET execution_time = 999999 WHERE version = 1";
+            sqlx::query(upd).execute(&pool).await.expect("mark");
+            let marked = snap(&pool, MIGRATION_TABLE).await;
+            assert_ne!(marked, before);
+            keys.migrate().await.expect("repeat");
+            assert_eq!(snap(&pool, MIGRATION_TABLE).await, marked);
+            assert_eq!(snap(&pool, LEGACY_MIGRATION_TABLE).await, before);
         });
     }
 }
