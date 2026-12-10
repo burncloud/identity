@@ -8,9 +8,13 @@ use crate::StoreError;
 /// 控制台列 key 用的一行：`KeyId`、展示用前缀、状态和创建时间。不含哈希，不含明文。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeySummary {
+    /// 密钥标识。
     pub key: KeyId,
+    /// 展示用前缀，不参与校验。
     pub prefix: KeyPrefix,
+    /// 当前密钥状态。
     pub status: KeyStatus,
+    /// 密钥创建时间。
     pub created_at: UnixMillis,
 }
 
