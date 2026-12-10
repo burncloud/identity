@@ -140,10 +140,34 @@ impl PostgresKeys {
         if updated.rows_affected() == 1 {
             return Ok(());
         }
-        match self.get(key).await {
-            Ok(_) => Err(StoreError::AlreadyInactive),
-            Err(error) => Err(error),
-        }
+        let mut tx = self.pool.begin().await.map_err(database)?;
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT status FROM api_keys WHERE key_id = $1 FOR UPDATE")
+                .bind(key.0.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(database)?;
+        let outcome = match current {
+            None => Err(StoreError::NotFound),
+            Some(value) => match parse_status(&value) {
+                Ok(KeyStatus::Active) => {
+                    sqlx::query(
+                        "UPDATE api_keys SET status = $2 WHERE key_id = $1 AND status = 'active'",
+                    )
+                    .bind(key.0.as_str())
+                    .bind(status)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(database)?;
+                    tx.commit().await.map_err(database)?;
+                    return Ok(());
+                }
+                Ok(KeyStatus::Revoked | KeyStatus::Disabled) => Err(StoreError::AlreadyInactive),
+                Err(error) => Err(error),
+            },
+        };
+        tx.rollback().await.map_err(database)?;
+        outcome
     }
 }
 
@@ -350,8 +374,16 @@ mod tests {
                     "inactive"
                 );
                 assert_eq!(
+                    keys.get(&key).await.expect("get after again").status,
+                    first
+                );
+                assert_eq!(
                     class(&apply(&keys, &key, second).await.expect_err("cross")),
                     "inactive"
+                );
+                assert_eq!(
+                    keys.get(&key).await.expect("get after cross").status,
+                    first
                 );
                 let blob = column(
                     &keys,
@@ -370,6 +402,102 @@ mod tests {
                 class(&keys.disable(&missing).await.expect_err("disable")),
                 "missing"
             );
+        });
+    }
+
+    #[test]
+    fn cas_inactive_retries_when_active_row_appears_after_zero_row_update() {
+        runtime().block_on(async {
+            let keys = migrated().await;
+            sqlx::query(
+                "CREATE FUNCTION insert_key_after_update() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN \
+                 INSERT INTO api_keys (key_id, account, hash, prefix, status, created_at) \
+                 VALUES (TG_ARGV[0], 'acct', TG_ARGV[1], 'pre', TG_ARGV[2], 7) \
+                 ON CONFLICT (key_id) DO NOTHING; \
+                 RETURN NULL; \
+                 END; $$",
+            )
+            .execute(&keys.pool)
+            .await
+            .expect("create trigger fn");
+            for (trigger_sql, key_id, op, expect_ok, expect_status) in [
+                (
+                    "CREATE TRIGGER insert_after_update AFTER UPDATE ON api_keys FOR EACH STATEMENT EXECUTE FUNCTION insert_key_after_update('race-revoke', 'race-revoke-hash', 'active')",
+                    "race-revoke",
+                    KeyStatus::Revoked,
+                    true,
+                    KeyStatus::Revoked,
+                ),
+                (
+                    "CREATE TRIGGER insert_after_update AFTER UPDATE ON api_keys FOR EACH STATEMENT EXECUTE FUNCTION insert_key_after_update('race-disable', 'race-disable-hash', 'active')",
+                    "race-disable",
+                    KeyStatus::Disabled,
+                    true,
+                    KeyStatus::Disabled,
+                ),
+                (
+                    "CREATE TRIGGER insert_after_update AFTER UPDATE ON api_keys FOR EACH STATEMENT EXECUTE FUNCTION insert_key_after_update('race-revoked', 'race-revoked-hash', 'revoked')",
+                    "race-revoked",
+                    KeyStatus::Disabled,
+                    false,
+                    KeyStatus::Revoked,
+                ),
+            ] {
+                sqlx::query(trigger_sql)
+                    .execute(&keys.pool)
+                    .await
+                    .expect("create trigger");
+                let key = KeyId(key_id.to_owned());
+                let result = apply(&keys, &key, op).await;
+                sqlx::query("DROP TRIGGER insert_after_update ON api_keys")
+                    .execute(&keys.pool)
+                    .await
+                    .expect("drop trigger");
+                if expect_ok {
+                    result.expect("retry after active row appears");
+                } else {
+                    assert_eq!(class(&result.expect_err("already inactive")), "inactive");
+                }
+                assert_eq!(keys.get(&key).await.expect("get").status, expect_status);
+            }
+        });
+    }
+
+    #[test]
+    fn concurrent_revoke_and_disable_only_transitions_once() {
+        runtime().block_on(async {
+            let keys = migrated().await;
+            for round in 0..4_usize {
+                let id = format!("concurrent-{round}");
+                let hash = format!("concurrent-hash-{round}");
+                let key = KeyId(id.clone());
+                keys.insert(&record(&id, &hash, KeyStatus::Active))
+                    .await
+                    .expect("insert");
+                let revoke_keys = PostgresKeys::new(keys.pool.clone());
+                let disable_keys = PostgresKeys::new(keys.pool.clone());
+                let revoke_key = key.clone();
+                let disable_key = key.clone();
+                let revoke_task =
+                    tokio::spawn(async move { revoke_keys.revoke(&revoke_key).await });
+                let disable_task =
+                    tokio::spawn(async move { disable_keys.disable(&disable_key).await });
+                let revoke_res = revoke_task.await.expect("revoke join");
+                let disable_res = disable_task.await.expect("disable join");
+                let final_status = keys.get(&key).await.expect("get").status;
+                match (revoke_res, disable_res) {
+                    (Ok(()), Err(StoreError::AlreadyInactive)) => {
+                        assert_eq!(final_status, KeyStatus::Revoked);
+                    }
+                    (Err(StoreError::AlreadyInactive), Ok(())) => {
+                        assert_eq!(final_status, KeyStatus::Disabled);
+                    }
+                    (left, right) => {
+                        panic!("unexpected concurrent results: ({left:?}, {right:?})");
+                    }
+                }
+            }
         });
     }
 }
