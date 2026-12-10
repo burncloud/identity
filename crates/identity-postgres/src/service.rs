@@ -15,6 +15,7 @@ const DUMMY_HASH: &str = "000000000000000000000000000000000000000000000000000000
 
 /// 账户当前能否发 key。本 crate 不查询 billing。`Ok(false)` 表示不能发，`Err` 只表示查询失败。
 pub trait Accounts: Send + Sync {
+    /// 查询账户发 key 资格失败时的错误类型。
     type Error: core::error::Error + Send + Sync + 'static;
 
     /// # Errors
@@ -29,10 +30,13 @@ pub trait Accounts: Send + Sync {
 /// 发 key、校验、吊销或禁用时，存储或端口失败。
 #[derive(Debug, thiserror::Error)]
 pub enum KeyServiceError<E> {
+    /// 密钥存储读写失败。
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// 生成密钥材料失败。
     #[error(transparent)]
     Material(#[from] GenerateError),
+    /// 账户发 key 资格查询失败。
     #[error("账户查询失败")]
     Accounts(#[source] E),
 }

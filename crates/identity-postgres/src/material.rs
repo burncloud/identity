@@ -6,6 +6,7 @@ use subtle::ConstantTimeEq;
 /// 生成密钥材料失败。
 #[derive(Debug, thiserror::Error)]
 pub enum GenerateError {
+    /// 读取操作系统 CSPRNG 随机数失败。
     #[error("读取系统随机数失败")]
     Random(#[source] getrandom::Error),
 }
@@ -19,7 +20,9 @@ pub enum GenerateError {
 /// `stored.prefix` 是 `KeyId` 的前 8 个字符，只用于展示，不参与校验。
 #[derive(Clone)]
 pub struct GeneratedKey {
+    /// 落库用的密钥元数据（含 `KeyId`、前缀与哈希，不含明文）。
     pub stored: StoredKey,
+    /// 完整密钥明文，仅在签发时返回一次。
     pub plaintext: KeyPlaintext,
 }
 

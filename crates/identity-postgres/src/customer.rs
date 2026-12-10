@@ -6,8 +6,10 @@ use crate::PostgresKeys;
 /// 读写账户客户类型失败。读失败或读到无法识别的值时都返回错误，不回退到 `CustomerType::Stable`。
 #[derive(Debug, thiserror::Error)]
 pub enum CustomerTypeError {
+    /// 表中读出的客户类型无法识别。
     #[error("客户类型无法识别")]
     Unknown,
+    /// 底层数据库执行错误。
     #[error("数据库错误")]
     Database(#[source] Box<sqlx::Error>),
 }

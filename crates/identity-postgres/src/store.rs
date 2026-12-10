@@ -15,17 +15,24 @@ const LEGACY_MIGRATION_TABLE: &str = "_sqlx_migrations";
 /// 表上分开存放的密钥状态。`revoke` 和 `disable` 只把 `active` 比较并交换成对应状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyStatus {
+    /// 生效中，可以通过鉴权校验。
     Active,
+    /// 已吊销，鉴权时视为无效。
     Revoked,
+    /// 已禁用，鉴权时视为无效。
     Disabled,
 }
 
 /// 一行密钥：`StoredKey`、账户、状态和创建时间。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyRecord {
+    /// 密钥标识、展示用前缀与哈希。
     pub stored: StoredKey,
+    /// 该密钥所属的账户标识。
     pub account: AccountId,
+    /// 当前密钥状态。
     pub status: KeyStatus,
+    /// 密钥创建时间。
     pub created_at: UnixMillis,
 }
 
