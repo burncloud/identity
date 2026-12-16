@@ -46,10 +46,12 @@ fn summary_from_row(row: &sqlx::postgres::PgRow) -> Result<KeySummary, StoreErro
     let created_at: i64 = row.try_get("created_at").map_err(database)?;
     let status: String = row.try_get("status").map_err(database)?;
     Ok(KeySummary {
-        key: KeyId(row.try_get("key_id").map_err(database)?),
-        prefix: KeyPrefix(row.try_get("prefix").map_err(database)?),
+        key: KeyId::new(row.try_get("key_id").map_err(database)?),
+        prefix: KeyPrefix::new(row.try_get("prefix").map_err(database)?),
         status: parse_status(&status)?,
-        created_at: UnixMillis(u64::try_from(created_at).map_err(|_| StoreError::ClockOutOfRange)?),
+        created_at: UnixMillis::new(
+            u64::try_from(created_at).map_err(|_| StoreError::ClockOutOfRange)?,
+        ),
     })
 }
 
@@ -77,28 +79,28 @@ mod tests {
     }
 
     fn account(name: &str) -> AccountId {
-        AccountId(name.to_owned())
+        AccountId::new(name.to_owned())
     }
 
     fn record(owner: &str, key: &str, created_at: u64) -> KeyRecord {
         KeyRecord {
-            stored: StoredKey {
-                key: KeyId(key.to_owned()),
-                hash: KeyHash(format!("hash-of-{key}")),
-                prefix: KeyPrefix(format!("pre-{key}")),
-            },
+            stored: StoredKey::new(
+                KeyId::new(key.to_owned()),
+                KeyHash::new(format!("hash-of-{key}")),
+                KeyPrefix::new(format!("pre-{key}")),
+            ),
             account: account(owner),
             status: KeyStatus::Active,
-            created_at: UnixMillis(created_at),
+            created_at: UnixMillis::new(created_at),
         }
     }
 
     fn summary(key: &str, status: KeyStatus, created_at: u64) -> KeySummary {
         KeySummary {
-            key: KeyId(key.to_owned()),
-            prefix: KeyPrefix(format!("pre-{key}")),
+            key: KeyId::new(key.to_owned()),
+            prefix: KeyPrefix::new(format!("pre-{key}")),
             status,
-            created_at: UnixMillis(created_at),
+            created_at: UnixMillis::new(created_at),
         }
     }
 
@@ -116,8 +118,10 @@ mod tests {
             ] {
                 keys.insert(&row).await.expect("insert");
             }
-            keys.revoke(&KeyId("k1".to_owned())).await.expect("revoke");
-            keys.disable(&KeyId("k4".to_owned()))
+            keys.revoke(&KeyId::new("k1".to_owned()))
+                .await
+                .expect("revoke");
+            keys.disable(&KeyId::new("k4".to_owned()))
                 .await
                 .expect("disable");
             assert_eq!(
@@ -154,7 +158,7 @@ mod tests {
                 stored: generated.stored,
                 account: account("a"),
                 status: KeyStatus::Active,
-                created_at: UnixMillis(5),
+                created_at: UnixMillis::new(5),
             })
             .await
             .expect("insert");

@@ -6,7 +6,7 @@ use crate::PostgresKeys;
 /// 读写账户客户类型失败。读失败或读到无法识别的值时都返回错误，不回退到 `CustomerType::Stable`。
 #[derive(Debug, thiserror::Error)]
 pub enum CustomerTypeError {
-    /// 表中读出的客户类型无法识别。
+    /// 待读写的客户类型无法识别。
     #[error("客户类型无法识别")]
     Unknown,
     /// 底层数据库执行错误。
@@ -19,7 +19,7 @@ impl PostgresKeys {
     ///
     /// # Errors
     ///
-    /// 数据库失败时返回 [`CustomerTypeError::Database`]。
+    /// 不支持的客户类型返回 [`CustomerTypeError::Unknown`]，不执行写入。数据库失败时返回 [`CustomerTypeError::Database`]。
     pub async fn set_customer_type(
         &self,
         account: &AccountId,
@@ -29,7 +29,7 @@ impl PostgresKeys {
             "INSERT INTO customer_types (account, customer_type) VALUES ($1, $2) ON CONFLICT (account) DO UPDATE SET customer_type = EXCLUDED.customer_type",
         )
         .bind(account.0.as_str())
-        .bind(customer_code(customer))
+        .bind(customer_code(customer)?)
         .execute(&self.pool)
         .await
         .map(|_| ())
@@ -51,11 +51,12 @@ impl CustomerTypes for PostgresKeys {
     }
 }
 
-const fn customer_code(customer: CustomerType) -> &'static str {
+const fn customer_code(customer: CustomerType) -> Result<&'static str, CustomerTypeError> {
     match customer {
-        CustomerType::Cheapest => "cheapest",
-        CustomerType::Stable => "stable",
-        CustomerType::Quality => "quality",
+        CustomerType::Cheapest => Ok("cheapest"),
+        CustomerType::Stable => Ok("stable"),
+        CustomerType::Quality => Ok("quality"),
+        _ => Err(CustomerTypeError::Unknown),
     }
 }
 
@@ -92,7 +93,7 @@ mod tests {
     use sqlx::migrate::{Migration, MigrationType, Migrator};
     use sqlx::SqlSafeStr;
 
-    use super::customer_code;
+    use super::{customer_code, parse_customer};
     use crate::{
         Accounts, CustomerTypeError, KeyRecord, KeyStatus, KeySummary, PostgresKeyService,
         PostgresKeys,
@@ -199,7 +200,25 @@ mod tests {
     }
 
     fn account(name: &str) -> AccountId {
-        AccountId(name.to_owned())
+        AccountId::new(name.to_owned())
+    }
+
+    #[test]
+    fn stored_customer_codes_are_exact_and_stable() {
+        for (value, code) in [
+            (CustomerType::Cheapest, "cheapest"),
+            (CustomerType::Stable, "stable"),
+            (CustomerType::Quality, "quality"),
+        ] {
+            assert_eq!(customer_code(value).expect("encode"), code);
+            assert_eq!(parse_customer(code).expect("decode"), value);
+        }
+        for code in ["", "Stable", "stable ", "future"] {
+            assert!(matches!(
+                parse_customer(code),
+                Err(CustomerTypeError::Unknown)
+            ));
+        }
     }
 
     #[test]
@@ -374,10 +393,7 @@ mod tests {
                 .authenticate(&seeded.active_plain)
                 .await
                 .expect("auth active"),
-            Some(Principal {
-                account: acct_a.clone(),
-                key: seeded.active_key.clone(),
-            })
+            Some(Principal::new(acct_a.clone(), seeded.active_key.clone()))
         );
         assert_eq!(
             service
@@ -509,7 +525,7 @@ mod tests {
                 let keys = PostgresKeys::new(pool.clone());
                 let service = TestService::new(
                     PostgresKeys::new(pool.clone()),
-                    FixedClock(UnixMillis(100)),
+                    FixedClock(UnixMillis::new(100)),
                     OpenAccounts,
                 );
                 let acct_a = account("acct-a");
@@ -604,7 +620,10 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let observed = keys.customer_type(target).await.expect("read final");
         assert!(allowed.contains(&observed));
-        assert_eq!(rows[0], customer_code(observed));
+        assert_eq!(
+            rows[0],
+            customer_code(observed).expect("known customer type")
+        );
     }
 
     #[test]
@@ -715,7 +734,7 @@ mod tests {
                     .expect("blocker pid");
                 sqlx::query("INSERT INTO customer_types (account, customer_type) VALUES ($1, $2)")
                     .bind(target.0.as_str())
-                    .bind(customer_code(CustomerType::Cheapest))
+                    .bind("cheapest")
                     .execute(&mut *blocker_tx)
                     .await
                     .expect("uncommitted insert");

@@ -86,11 +86,11 @@ where
         created_at: UnixMillis,
     ) -> Result<IssuedKey, KeyLifecycleError<KeyServiceError<A::Error>>> {
         let generated = generate_key().map_err(material)?;
-        let issued = IssuedKey {
-            key: generated.stored.key.clone(),
-            plaintext: generated.plaintext,
-            prefix: generated.stored.prefix.clone(),
-        };
+        let issued = IssuedKey::new(
+            generated.stored.key.clone(),
+            generated.plaintext,
+            generated.stored.prefix.clone(),
+        );
         self.keys
             .insert(&KeyRecord {
                 stored: generated.stored,
@@ -146,7 +146,7 @@ where
         let record = match self.keys.get(&key_id).await {
             Ok(record) => record,
             Err(StoreError::NotFound) => {
-                let matched = key_hashes_equal(&computed, &KeyHash(DUMMY_HASH.to_owned()));
+                let matched = key_hashes_equal(&computed, &KeyHash::new(DUMMY_HASH.to_owned()));
                 let _matched = std::hint::black_box(matched);
                 return Ok(None);
             }
@@ -154,10 +154,7 @@ where
         };
         let matched = key_hashes_equal(&computed, &record.stored.hash);
         if matched && record.status == KeyStatus::Active {
-            Ok(Some(Principal {
-                account: record.account,
-                key: record.stored.key,
-            }))
+            Ok(Some(Principal::new(record.account, record.stored.key)))
         } else {
             Ok(None)
         }
@@ -296,11 +293,11 @@ mod tests {
     #[test]
     fn lifecycle_issues_authenticates_and_stops_keys() {
         runtime().block_on(async {
-            let account = AccountId("acct".to_owned());
+            let account = AccountId::new("acct".to_owned());
             let open = Arc::new(AtomicBool::new(true));
             let service = Svc::new(
                 migrated().await,
-                FixedClock(UnixMillis(42)),
+                FixedClock(UnixMillis::new(42)),
                 Gate(Arc::clone(&open)),
             );
             let issued = service.issue(&account).await.expect("issue");
@@ -309,7 +306,7 @@ mod tests {
             let loaded = service.keys.get(&issued.key).await.expect("get");
             assert_eq!(
                 (loaded.created_at, loaded.status),
-                (UnixMillis(42), KeyStatus::Active)
+                (UnixMillis::new(42), KeyStatus::Active)
             );
             assert!(
                 !format!("{loaded:?}{}", dump_rows(&service.keys).await).contains(&plain),
@@ -327,7 +324,7 @@ mod tests {
             ] {
                 assert_eq!(auth(&service, &sample).await, None);
             }
-            let missing = KeyId("missing".to_owned());
+            let missing = KeyId::new("missing".to_owned());
             for key in [&issued.key, &missing] {
                 assert!(service.limit(key).await.expect("limit").is_none());
             }
@@ -356,10 +353,10 @@ mod tests {
     #[test]
     fn issue_maps_accounts_error_to_storage_without_inserting_key() {
         runtime().block_on(async {
-            let account = AccountId("acct".to_owned());
+            let account = AccountId::new("acct".to_owned());
             let service = PostgresKeyService::new(
                 migrated().await,
-                FixedClock(UnixMillis(42)),
+                FixedClock(UnixMillis::new(42)),
                 FailingAccounts,
             );
             let result = service.issue(&account).await;

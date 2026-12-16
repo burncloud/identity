@@ -259,14 +259,16 @@ fn record_from_row(row: &sqlx::postgres::PgRow) -> Result<KeyRecord, StoreError>
     let created_at: i64 = row.try_get("created_at").map_err(database)?;
     let status: String = row.try_get("status").map_err(database)?;
     Ok(KeyRecord {
-        stored: StoredKey {
-            key: KeyId(row.try_get("key_id").map_err(database)?),
-            hash: KeyHash(row.try_get("hash").map_err(database)?),
-            prefix: KeyPrefix(row.try_get("prefix").map_err(database)?),
-        },
-        account: AccountId(row.try_get("account").map_err(database)?),
+        stored: StoredKey::new(
+            KeyId::new(row.try_get("key_id").map_err(database)?),
+            KeyHash::new(row.try_get("hash").map_err(database)?),
+            KeyPrefix::new(row.try_get("prefix").map_err(database)?),
+        ),
+        account: AccountId::new(row.try_get("account").map_err(database)?),
         status: parse_status(&status)?,
-        created_at: UnixMillis(u64::try_from(created_at).map_err(|_| StoreError::ClockOutOfRange)?),
+        created_at: UnixMillis::new(
+            u64::try_from(created_at).map_err(|_| StoreError::ClockOutOfRange)?,
+        ),
     })
 }
 
@@ -308,14 +310,14 @@ mod tests {
 
     fn record(key: &str, hash: &str, status: KeyStatus) -> KeyRecord {
         KeyRecord {
-            stored: StoredKey {
-                key: KeyId(key.to_owned()),
-                hash: KeyHash(hash.to_owned()),
-                prefix: KeyPrefix("p".to_owned()),
-            },
-            account: AccountId("a".to_owned()),
+            stored: StoredKey::new(
+                KeyId::new(key.to_owned()),
+                KeyHash::new(hash.to_owned()),
+                KeyPrefix::new("p".to_owned()),
+            ),
+            account: AccountId::new("a".to_owned()),
             status,
-            created_at: UnixMillis(1),
+            created_at: UnixMillis::new(1),
         }
     }
 
@@ -384,11 +386,11 @@ mod tests {
                 assert_eq!(class(&error), expect);
             }
             assert_eq!(
-                class(&keys.get(&KeyId("9".to_owned())).await.expect_err("missing")),
+                class(&keys.get(&KeyId::new("9".to_owned())).await.expect_err("missing")),
                 "missing"
             );
             let mut late = record("5", "z", KeyStatus::Active);
-            late.created_at = UnixMillis(u64::MAX);
+            late.created_at = UnixMillis::new(u64::MAX);
             assert_eq!(
                 class(&keys.insert(&late).await.expect_err("clock")),
                 "clock"
@@ -430,9 +432,9 @@ mod tests {
                 let key = generated.stored.key.clone();
                 keys.insert(&KeyRecord {
                     stored: generated.stored,
-                    account: AccountId("acct".to_owned()),
+                    account: AccountId::new("acct".to_owned()),
                     status: KeyStatus::Active,
-                    created_at: UnixMillis(7),
+                    created_at: UnixMillis::new(7),
                 })
                 .await
                 .expect("insert");
@@ -462,7 +464,7 @@ mod tests {
                 .join("\n");
                 assert!(!blob.contains(&plain), "plaintext stored");
             }
-            let missing = KeyId("missing".to_owned());
+            let missing = KeyId::new("missing".to_owned());
             assert_eq!(
                 class(&keys.revoke(&missing).await.expect_err("revoke")),
                 "missing"
@@ -517,7 +519,7 @@ mod tests {
                     .execute(&keys.pool)
                     .await
                     .expect("create trigger");
-                let key = KeyId(key_id.to_owned());
+                let key = KeyId::new(key_id.to_owned());
                 let result = apply(&keys, &key, op).await;
                 sqlx::query("DROP TRIGGER insert_after_update ON api_keys")
                     .execute(&keys.pool)
@@ -540,7 +542,7 @@ mod tests {
             for round in 0..4_usize {
                 let id = format!("concurrent-{round}");
                 let hash = format!("concurrent-hash-{round}");
-                let key = KeyId(id.clone());
+                let key = KeyId::new(id.clone());
                 keys.insert(&record(&id, &hash, KeyStatus::Active))
                     .await
                     .expect("insert");
@@ -610,7 +612,7 @@ mod tests {
             let row = record("k1", "h1", KeyStatus::Active);
             keys.insert(&row).await.expect("insert key");
             assert_eq!(keys.get(&row.stored.key).await.expect("get key"), row);
-            let acct = AccountId("a1".to_owned());
+            let acct = AccountId::new("a1".to_owned());
             keys.set_customer_type(&acct, CustomerType::Quality).await.expect("set customer");
             assert_eq!(keys.customer_type(&acct).await.expect("get customer"), CustomerType::Quality);
         });
@@ -624,7 +626,7 @@ mod tests {
             legacy.run(&pool).await.expect("legacy migrate");
             let keys = PostgresKeys::new(pool.clone());
             let row = record("legacy-k1", "legacy-h1", KeyStatus::Active);
-            let acct = AccountId("legacy-a1".to_owned());
+            let acct = AccountId::new("legacy-a1".to_owned());
             keys.insert(&row).await.expect("seed key");
             keys.set_customer_type(&acct, CustomerType::Cheapest)
                 .await
