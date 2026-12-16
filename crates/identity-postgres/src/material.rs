@@ -48,12 +48,8 @@ pub fn generate_key() -> Result<GeneratedKey, GenerateError> {
     let prefix = key_id[..8].to_owned();
     let hash = hash_plaintext(&plaintext);
     Ok(GeneratedKey {
-        stored: StoredKey {
-            key: KeyId(key_id),
-            hash,
-            prefix: KeyPrefix(prefix),
-        },
-        plaintext: KeyPlaintext(plaintext),
+        stored: StoredKey::new(KeyId::new(key_id), hash, KeyPrefix::new(prefix)),
+        plaintext: KeyPlaintext::new(plaintext),
     })
 }
 
@@ -62,7 +58,7 @@ pub fn generate_key() -> Result<GeneratedKey, GenerateError> {
 /// 比较哈希用 [`key_hashes_equal`]。它通过 `subtle` 做常量时间比较。
 #[must_use]
 pub fn hash_plaintext(plaintext: &str) -> KeyHash {
-    KeyHash(encode_hex(&Sha256::digest(plaintext.as_bytes())))
+    KeyHash::new(encode_hex(&Sha256::digest(plaintext.as_bytes())))
 }
 
 /// 常量时间比较两个密钥哈希。
@@ -85,7 +81,7 @@ pub fn plaintext_key_id(raw: &str) -> Option<KeyId> {
     if !is_lower_hex(&bytes[..32]) || !is_lower_hex(&bytes[33..]) {
         return None;
     }
-    Some(KeyId(raw[..32].to_owned()))
+    Some(KeyId::new(raw[..32].to_owned()))
 }
 
 fn random_bytes<const N: usize>() -> Result<[u8; N], GenerateError> {
@@ -150,15 +146,16 @@ mod tests {
     fn hash_is_stable_sha256_and_compare_is_constant_time() {
         let sample = fake(b'a', b'b', 32, 64);
         let hashed = hash_plaintext(&sample);
-        let expected =
-            KeyHash("974c1c665d6a26f80a933ea30df9e81d03ae6449d1eb6cd72fa658f251515373".to_owned());
+        let expected = KeyHash::new(
+            "974c1c665d6a26f80a933ea30df9e81d03ae6449d1eb6cd72fa658f251515373".to_owned(),
+        );
         assert!(key_hashes_equal(&hashed, &hash_plaintext(&sample)));
         assert!(key_hashes_equal(&hashed, &expected));
         assert!(!key_hashes_equal(
             &hashed,
             &hash_plaintext(&fake(b'a', b'c', 32, 64))
         ));
-        assert!(!key_hashes_equal(&hashed, &KeyHash("ab".to_owned())));
+        assert!(!key_hashes_equal(&hashed, &KeyHash::new("ab".to_owned())));
         assert!(plaintext_key_id(&sample).is_some());
         for sample in [
             String::new(),

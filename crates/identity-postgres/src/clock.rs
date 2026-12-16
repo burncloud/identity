@@ -7,13 +7,13 @@ use crate::StoreError;
 
 /// 操作系统时钟。`now` 是 UTC Unix 毫秒。
 ///
-/// 纪元之前或毫秒超出 `u64` 时返回 `UnixMillis(u64::MAX)`。发 key 时该值放不进 `BIGINT`，得到 [`StoreError::ClockOutOfRange`]。
+/// 纪元之前或毫秒超出 `u64` 时返回 `UnixMillis::new(u64::MAX)`。发 key 时该值放不进 `BIGINT`，得到 [`StoreError::ClockOutOfRange`]。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now(&self) -> UnixMillis {
-        unix_millis(SystemTime::now()).unwrap_or(UnixMillis(u64::MAX))
+        unix_millis(SystemTime::now()).unwrap_or(UnixMillis::new(u64::MAX))
     }
 }
 
@@ -22,7 +22,7 @@ fn unix_millis(time: SystemTime) -> Result<UnixMillis, StoreError> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| StoreError::ClockOutOfRange)?;
     let millis = u64::try_from(since_epoch.as_millis()).map_err(|_| StoreError::ClockOutOfRange)?;
-    Ok(UnixMillis(millis))
+    Ok(UnixMillis::new(millis))
 }
 
 #[cfg(test)]
